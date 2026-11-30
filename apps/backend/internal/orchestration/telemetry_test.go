@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"openalbert/apps/backend/internal/domain"
+	"openalbert/apps/backend/internal/integrations"
+	"openalbert/apps/backend/internal/storage"
 	"openalbert/apps/backend/internal/telemetry"
 )
 
@@ -86,5 +89,77 @@ func TestDeliveryLogIncludesTurnAndActualLatency(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "Private content") {
 		t.Fatal("message body leaked")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestTelegramPollErrorLogsActualDurationAndSafeTransportReason(t *testing.T) {
+	const secretToken = "123456:POLL_SECRET_TOKEN"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		time.Sleep(60 * time.Millisecond)
+		return nil, &url.Error{Op: "Post", URL: req.URL.String(), Err: context.DeadlineExceeded}
+	})}
+	tg, err := integrations.NewTelegram(integrations.TelegramConfig{
+		Token:          secretToken,
+		BaseURL:        "https://api.telegram.org",
+		AllowedUserIDs: []int64{7},
+		HTTPClient:     client,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var logs lockedLog
+	clk := NewFakeClock(time.Now().UTC())
+	r := &Runtime{
+		Repo:     storage.NewMemory(),
+		Telegram: tg,
+		Logger:   telemetry.New(&logs),
+		Clock:    clk,
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.poll(ctx)
+	}()
+
+	// Wait until the failed poll event is logged, then cancel during the 5s retry pause.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(logs.snapshot(), `"telegram.poll"`) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	raw := strings.TrimSpace(logs.snapshot())
+	if raw == "" {
+		t.Fatal("expected telegram.poll error log")
+	}
+	if strings.Contains(raw, secretToken) || strings.Contains(raw, "api.telegram.org") {
+		t.Fatalf("telegram.poll log leaked token or URL: %s", raw)
+	}
+	var row map[string]any
+	if err := json.Unmarshal([]byte(strings.Split(raw, "\n")[0]), &row); err != nil {
+		t.Fatalf("unmarshal log: %v (%s)", err, raw)
+	}
+	if row["operation"] != "telegram.poll" || row["result"] != "error" {
+		t.Fatalf("unexpected poll log row: %v", row)
+	}
+	if row["error_code"] != "timeout" || row["transport_error"] != "timeout" || row["retryable"] != true {
+		t.Fatalf("unexpected poll error classification: %v", row)
+	}
+	durationMS, ok := row["duration_ms"].(float64)
+	if !ok || durationMS < 50 {
+		t.Fatalf("expected actual poll duration >= 50ms, got %v (%v)", row["duration_ms"], row)
 	}
 }

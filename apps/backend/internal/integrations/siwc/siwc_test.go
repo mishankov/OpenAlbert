@@ -933,3 +933,31 @@ func TestProfileDeadlineIncludesWaitingForCredentialRefresh(t *testing.T) {
 		t.Fatal("profile request waited beyond its deadline for another refresh")
 	}
 }
+
+func TestNewUsesClonedHardenedHTTP2Transport(t *testing.T) {
+	defaultTransport := http.DefaultTransport.(*http.Transport)
+	defaultHTTP2Before := defaultTransport.HTTP2
+
+	c, err := New(filepath.Join(t.TempDir(), "chatgpt.json"), "gpt-5.4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	tr, ok := c.http.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("expected cloned *http.Transport, got %T", c.http.Transport)
+	}
+	if tr == defaultTransport {
+		t.Fatal("siwc client reused http.DefaultTransport directly")
+	}
+	if tr.HTTP2 == nil {
+		t.Fatal("missing HTTP2 config on siwc transport")
+	}
+	if tr.HTTP2.SendPingTimeout != 15*time.Second || tr.HTTP2.PingTimeout != 10*time.Second || tr.HTTP2.WriteByteTimeout != 10*time.Second {
+		t.Fatalf("unexpected siwc HTTP2 config: %+v", tr.HTTP2)
+	}
+	if defaultTransport.HTTP2 != defaultHTTP2Before {
+		t.Fatal("http.DefaultTransport.HTTP2 was mutated")
+	}
+}

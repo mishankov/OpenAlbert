@@ -3,21 +3,27 @@ package integrations
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"log/slog"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"os"
 	"path"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -47,6 +53,8 @@ type Telegram struct {
 	ChatGPT                *ChatGPTControls
 	config                 TelegramConfig
 	client                 *http.Client
+	pollMu                 sync.Mutex
+	pollClient             *http.Client
 	ownerID                int64
 	workspaceGroupID       int64
 	users                  map[int64]bool
@@ -95,6 +103,85 @@ func deliveryError(err error) error {
 	return &TelegramDeliveryError{Cause: err, Unknown: true}
 }
 
+// TelegramTransportError records a safe, redacted transport failure category
+// without retaining request URLs, bot tokens, or raw network error strings.
+type TelegramTransportError struct {
+	Category string
+}
+
+func (e *TelegramTransportError) Error() string {
+	if e.Category == "" || e.Category == "unknown" {
+		return "Telegram request failed"
+	}
+	return "Telegram request failed (" + e.Category + ")"
+}
+
+func (e *TelegramTransportError) DiagnosticCode() string {
+	switch e.Category {
+	case "timeout":
+		return "timeout"
+	case "dns":
+		return "dns_failed"
+	case "eof":
+		return "connection_eof"
+	case "reset":
+		return "connection_reset"
+	case "tls":
+		return "tls_failed"
+	case "connection":
+		return "connection_failed"
+	default:
+		return "telegram_request_failed"
+	}
+}
+
+func classifyTelegramTransportError(err error) *TelegramTransportError {
+	if err == nil {
+		return &TelegramTransportError{Category: "unknown"}
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return &TelegramTransportError{Category: "timeout"}
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return &TelegramTransportError{Category: "timeout"}
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return &TelegramTransportError{Category: "dns"}
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return &TelegramTransportError{Category: "eof"}
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNABORTED) {
+		return &TelegramTransportError{Category: "reset"}
+	}
+	var tlsAlert tls.AlertError
+	var tlsRecord tls.RecordHeaderError
+	var x509Unknown x509.UnknownAuthorityError
+	var x509Invalid x509.CertificateInvalidError
+	var x509Host x509.HostnameError
+	if errors.As(err, &tlsAlert) || errors.As(err, &tlsRecord) || errors.As(err, &x509Unknown) || errors.As(err, &x509Invalid) || errors.As(err, &x509Host) {
+		return &TelegramTransportError{Category: "tls"}
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) || errors.Is(err, net.ErrClosed) {
+		return &TelegramTransportError{Category: "connection"}
+	}
+	inner := err
+	for {
+		var urlErr *url.Error
+		if !errors.As(inner, &urlErr) || urlErr.Err == nil {
+			break
+		}
+		inner = urlErr.Err
+	}
+	if msg := inner.Error(); strings.HasPrefix(msg, "http2:") || strings.HasPrefix(msg, "stream error:") {
+		return &TelegramTransportError{Category: "connection"}
+	}
+	return &TelegramTransportError{Category: "unknown"}
+}
+
 func (e *TelegramError) Error() string { return fmt.Sprintf("Telegram API error %d", e.Code) }
 func NewTelegram(c TelegramConfig) (*Telegram, error) {
 	if c.Widgets == "" {
@@ -126,7 +213,20 @@ func NewTelegram(c TelegramConfig) (*Telegram, error) {
 	if c.MaxFileBytes <= 0 {
 		c.MaxFileBytes = 20 << 20
 	}
-	t := &Telegram{config: c, client: httpClient(c.HTTPClient, c.PollTimeout+15*time.Second), users: map[int64]bool{}, groups: map[int64]bool{}}
+	requestTimeout := c.PollTimeout + 15*time.Second
+	pollClient := httpClient(c.HTTPClient, requestTimeout)
+	if c.HTTPClient != nil && c.HTTPClient.Transport != nil {
+		if tr, ok := pollClient.Transport.(*http.Transport); ok && tr != nil {
+			pollClient.Transport = tr.Clone()
+		}
+	}
+	t := &Telegram{
+		config:     c,
+		client:     httpClient(c.HTTPClient, requestTimeout),
+		pollClient: pollClient,
+		users:      map[int64]bool{},
+		groups:     map[int64]bool{},
+	}
 	for _, id := range c.AllowedUserIDs {
 		if id <= 0 {
 			return nil, errors.New("Telegram user IDs must be positive")
@@ -201,7 +301,35 @@ func (t *Telegram) command(text string) (name string, otherBot bool) {
 	return strings.TrimPrefix(command, "/"), false
 }
 
+func (t *Telegram) getPollClient() *http.Client {
+	t.pollMu.Lock()
+	defer t.pollMu.Unlock()
+	return t.pollClient
+}
+
+// resetPollClient evicts idle connections and rotates to a fresh cloned
+// *http.Transport so a timed-out HTTP/2 stream whose async RST_STREAM cleanup
+// has not yet released the connection cannot pin the next poll to a dead socket.
+func (t *Telegram) resetPollClient(failed *http.Client) {
+	failed.CloseIdleConnections()
+	t.pollMu.Lock()
+	defer t.pollMu.Unlock()
+	if t.pollClient != failed {
+		return
+	}
+	tr, ok := failed.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		return
+	}
+	next := *failed
+	next.Transport = tr.Clone()
+	t.pollClient = &next
+}
+
 func (t *Telegram) api(ctx context.Context, method string, payload any, out any) error {
+	return t.apiWithClient(ctx, t.client, method, payload, out)
+}
+func (t *Telegram) apiWithClient(ctx context.Context, client *http.Client, method string, payload any, out any) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -211,21 +339,44 @@ func (t *Telegram) api(ctx context.Context, method string, payload any, out any)
 		return errors.New("invalid Telegram request")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	return t.response(ctx, req, out)
+	return t.responseWithClient(ctx, client, req, out)
 }
 func (t *Telegram) response(ctx context.Context, req *http.Request, out any) error {
+	return t.responseWithClient(ctx, t.client, req, out)
+}
+func (t *Telegram) responseWithClient(ctx context.Context, client *http.Client, req *http.Request, out any) error {
+	isPoll := client != t.client
 	// Telegram can report rate limits and other API errors in either successful or error HTTP responses.
-	resp, err := t.client.Do(req.WithContext(ctx))
+	resp, err := client.Do(req.WithContext(ctx))
 	if err != nil {
 		if ctx.Err() != nil {
+			if isPoll && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				t.resetPollClient(client)
+			}
 			return ctx.Err()
 		}
-		return errors.New("Telegram request failed")
+		if isPoll {
+			t.resetPollClient(client)
+		}
+		return classifyTelegramTransportError(err)
 	}
-	defer resp.Body.Close()
-	data, err := limitedRead(resp.Body, 4<<20)
+	const maxResponseBytes = 4 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	_ = resp.Body.Close()
 	if err != nil {
-		return err
+		if isPoll {
+			if ctx.Err() != nil {
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					t.resetPollClient(client)
+				}
+				return ctx.Err()
+			}
+			t.resetPollClient(client)
+		}
+		return classifyTelegramTransportError(err)
+	}
+	if int64(len(data)) > maxResponseBytes {
+		return errors.New("upstream response exceeds size limit")
 	}
 	var envelope struct {
 		OK          *bool           `json:"ok"`
@@ -371,7 +522,7 @@ func (t *Telegram) Poll(ctx context.Context, offset int64) ([]Update, error) {
 		Widget   *telegramWidgetQuery   `json:"widget_query"`
 		Callback *telegramCallbackQuery `json:"callback_query"`
 	}
-	err := t.api(ctx, "getUpdates", map[string]any{"offset": offset, "limit": 100, "timeout": int(t.config.PollTimeout / time.Second), "allowed_updates": []string{"message", "widget_query", "callback_query"}}, &raw)
+	err := t.apiWithClient(ctx, t.getPollClient(), "getUpdates", map[string]any{"offset": offset, "limit": 100, "timeout": int(t.config.PollTimeout / time.Second), "allowed_updates": []string{"message", "widget_query", "callback_query"}}, &raw)
 	if err != nil {
 		return nil, err
 	}
@@ -707,7 +858,7 @@ func (t *Telegram) Download(ctx context.Context, fileID string) ([]byte, error) 
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, errors.New("Telegram download failed")
+		return nil, classifyTelegramTransportError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
