@@ -116,6 +116,12 @@ const state = {
   searchReportMonth: null,
   searchToken: 0,
   searchBusy: false,
+  toolsPeriod: "7d",
+  toolsFilter: "",
+  toolsReport: null,
+  toolsReportPeriod: null,
+  toolsToken: 0,
+  toolsBusy: false,
 };
 const main = $("#main");
 const artifactURL = (artifact) =>
@@ -147,7 +153,8 @@ function setBusy(value) {
     state.memoryBusy ||
     state.memoryStatsBusy ||
     state.soulBusy ||
-    state.searchBusy;
+    state.searchBusy ||
+    state.toolsBusy;
   $("#refresh").disabled = anyBusy;
   $("#refresh").setAttribute("aria-busy", String(anyBusy));
 }
@@ -546,6 +553,7 @@ async function refresh() {
   const token = ++state.refreshToken;
   setBusy(true);
   try {
+    let refreshed = true;
     if (state.view === "memory") {
       if (state.memoryTab === "analytics") {
         state.memoryEntriesDirty = true;
@@ -559,12 +567,13 @@ async function refresh() {
       }
     } else if (state.view === "files") await loadFiles();
     else if (state.view === "search") await loadSearchLimits();
+    else if (state.view === "tools") refreshed = await loadToolsStats();
     else
       await Promise.all([
         loadList(false, true),
         state.id ? loadDetail(state.id, true) : Promise.resolve(),
       ]);
-    if (token === state.refreshToken) announce("Данные обновлены");
+    if (refreshed && token === state.refreshToken) announce("Данные обновлены");
   } finally {
     if (token === state.refreshToken) setBusy(false);
   }
@@ -574,12 +583,15 @@ function route() {
     ? "memory"
     : /^#\/search(?:\?|$)/.test(location.hash)
       ? "search"
-      : location.hash === "#/files" ? "files" : "sessions";
+      : /^#\/tools(?:\?|$)/.test(location.hash)
+        ? "tools"
+        : location.hash === "#/files" ? "files" : "sessions";
   const changedView = view !== state.view;
   state.view = view;
   document.body.classList.toggle("has-files", view === "files");
   document.body.classList.toggle("has-memory", view === "memory");
   document.body.classList.toggle("has-search", view === "search");
+  document.body.classList.toggle("has-tools", view === "tools");
   if (changedView) {
     clearTimeout(fileDebounce);
     clearTimeout(memoryDebounce);
@@ -589,13 +601,31 @@ function route() {
     ++state.memoryStatsToken;
     ++state.soulToken;
     ++state.searchToken;
-    state.fileBusy = state.memoryBusy = state.memoryStatsBusy = state.soulBusy = state.searchBusy = false;
+    ++state.toolsToken;
+    state.fileBusy = state.memoryBusy = state.memoryStatsBusy = state.soulBusy = state.searchBusy = state.toolsBusy = false;
     setBusy(false);
   }
-  for (const name of ["sessions", "memory", "files", "search"]) {
+  for (const name of ["sessions", "memory", "files", "search", "tools"]) {
     const link = $("#nav-" + name);
-    if (view === name) link.setAttribute("aria-current", "page");
-    else link.removeAttribute("aria-current");
+    if (view === name) {
+      link.setAttribute("aria-current", "page");
+      link.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    } else link.removeAttribute("aria-current");
+  }
+  if (view === "tools") {
+    ++state.detailToken;
+    ++state.refreshToken;
+    ++state.toolsToken;
+    state.toolsBusy = false;
+    setBusy(false);
+    closeDrawer(false);
+    state.routeTrace = "";
+    const params = new URLSearchParams(location.hash.split("?")[1] || "");
+    const periodParam = params.get("period") || "";
+    state.toolsPeriod = toolsPeriods.includes(periodParam) ? periodParam : "7d";
+    toolsShell();
+    loadToolsStats();
+    return;
   }
   if (view === "search") {
     ++state.detailToken;
@@ -1954,6 +1984,530 @@ function renderSearchLimits(report, preserveUI = false) {
     $(".chart-wrap", body)?.focus({ preventScroll: true });
   }
 }
+
+const toolsPeriods = ["24h", "7d", "30d", "all"];
+const toolsPeriodLabels = {
+  "24h": "24 часа",
+  "7d": "7 дней",
+  "30d": "30 дней",
+  all: "Всё время",
+};
+
+function fmtDurationMs(ms) {
+  if (ms === null || ms === undefined || Number.isNaN(Number(ms))) return "—";
+  const value = Number(ms);
+  if (value < 1000) return `${Math.round(value)} мс`;
+  if (value < 60000) {
+    return `${(value / 1000).toLocaleString("ru-RU", { maximumFractionDigits: 1 })} с`;
+  }
+  const totalSec = Math.round(value / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return secs ? `${mins} мин ${secs} с` : `${mins} мин`;
+}
+
+function fmtToolsBucketShort(bucket, unit) {
+  if (unit === "hour") {
+    const m = String(bucket || "").match(/T(\d{2}:\d{2})/);
+    return m ? m[1] : bucket;
+  }
+  return fmtDayShort(bucket);
+}
+
+function fmtToolsBucketFull(bucket, unit) {
+  if (unit === "hour") {
+    return String(bucket || "").replace("T", " ").replace("Z", " UTC");
+  }
+  return String(bucket || "");
+}
+
+function fmtToolsUTCDate(iso, withTime = false) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString(
+    "ru-RU",
+    withTime
+      ? { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "UTC" }
+      : { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" },
+  );
+}
+
+function fmtToolsPeriodRange(report) {
+  const pieces = [];
+  if (report.period === "24h" && report.period_start && report.period_end) {
+    pieces.push(
+      `Период: ${fmtToolsUTCDate(report.period_start, true)} — ${fmtToolsUTCDate(report.period_end, true)} (UTC)`,
+    );
+  } else if ((report.period === "7d" || report.period === "30d") && report.period_start && report.period_end) {
+    const endInclusive = new Date(new Date(report.period_end).getTime() - 1);
+    pieces.push(
+      `Период: ${fmtToolsUTCDate(report.period_start)} — ${fmtToolsUTCDate(endInclusive.toISOString())} (UTC)`,
+    );
+  } else if (report.period === "all") {
+    if (report.period_start && report.period_end) {
+      pieces.push(
+        `Данные: ${fmtToolsUTCDate(report.period_start)} — ${fmtToolsUTCDate(report.period_end)} (UTC)`,
+      );
+    } else {
+      pieces.push("Период: всё доступное время");
+    }
+  }
+  if (report.timeline_window_days) {
+    pieces.push(`На графике последние ${report.timeline_window_days} дн.`);
+  }
+  return pieces;
+}
+
+function toolsHash(period = state.toolsPeriod) {
+  return period && period !== "7d"
+    ? "#/tools?" + new URLSearchParams({ period })
+    : "#/tools";
+}
+
+function syncToolsTabUI() {
+  if (state.view !== "tools") return;
+  for (const period of toolsPeriods) {
+    const tab = $(`#tools-tab-${period}`);
+    if (!tab) continue;
+    const active = state.toolsPeriod === period;
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+  }
+  $("#tools-stats-body")?.setAttribute(
+    "aria-labelledby",
+    `tools-tab-${state.toolsPeriod}`,
+  );
+}
+
+function setToolsPeriod(period, { focusTab = false } = {}) {
+  if (state.view !== "tools" || !toolsPeriods.includes(period)) return;
+  const changed = state.toolsPeriod !== period;
+  state.toolsPeriod = period;
+  if (changed) {
+    state.toolsReport = null;
+    state.toolsReportPeriod = null;
+  }
+  history.replaceState(null, "", toolsHash(state.toolsPeriod));
+  syncToolsTabUI();
+  if (focusTab) $(`#tools-tab-${period}`)?.focus();
+  loadToolsStats();
+  if (changed) {
+    announce(`Открыт период: ${toolsPeriodLabels[period] || period}`);
+  }
+}
+
+function toolsShell() {
+  state.toolsReport = null;
+  state.toolsReportPeriod = null;
+  document.title = "Инструменты · OpenAlbert Inspector";
+  const altPrefix = isMac ? "⌥" : "Alt";
+  const tabsMarkup = toolsPeriods
+    .map((period, idx) => {
+      const num = idx + 1;
+      const lbl = toolsPeriodLabels[period];
+      return `<button class="tab" id="tools-tab-${period}" role="tab" data-tools-period="${period}" aria-controls="tools-stats-body" aria-selected="false" tabindex="-1" title="${esc(lbl)} (Alt+${num})" aria-keyshortcuts="Alt+${num}">${esc(lbl)} <kbd>${altPrefix} ${num}</kbd></button>`;
+    })
+    .join("");
+  main.innerHTML = `<div class="session-toolbar tools-toolbar"><div class="search-toolbar-top"><div class="session-heading"><h2>Статистика инструментов</h2><span id="tools-total-badge" class="search-provider-pill search-provider-disabled">Загрузка…</span></div></div><div id="tools-period-meta" class="search-period-meta"></div><nav class="tabs" role="tablist" aria-label="Период статистики инструментов">${tabsMarkup}</nav></div><div id="tools-stats-error" class="error hidden" role="alert"></div><div id="tools-stats-body" role="tabpanel" aria-labelledby="tools-tab-${esc(state.toolsPeriod)}" aria-busy="true"><div class="loading-line" role="status">Загружаем статистику вызовов инструментов…</div></div>`;
+  syncToolsTabUI();
+}
+
+async function loadToolsStats() {
+  if (state.view !== "tools") return false;
+  const token = ++state.toolsToken;
+  const requestedPeriod = state.toolsPeriod;
+  state.toolsBusy = true;
+  setBusy(state.busy);
+  const body = $("#tools-stats-body");
+  const errBox = $("#tools-stats-error");
+  if (!body || !errBox) return false;
+  errBox.classList.add("hidden");
+  body.setAttribute("aria-busy", "true");
+  const samePeriodLoaded = Boolean(
+    state.toolsReport && state.toolsReportPeriod === requestedPeriod,
+  );
+  const periodMeta = $("#tools-period-meta");
+  const badge = $("#tools-total-badge");
+  if (!samePeriodLoaded) {
+    if (periodMeta) periodMeta.innerHTML = "";
+    if (badge) {
+      badge.textContent = "Загрузка…";
+      badge.className = "search-provider-pill search-provider-disabled";
+    }
+    body.innerHTML =
+      '<div class="loading-line" role="status">Загружаем статистику вызовов инструментов…</div>';
+  }
+  try {
+    const qs = "?" + new URLSearchParams({ period: requestedPeriod });
+    const report = await api("tools/stats" + qs);
+    if (token !== state.toolsToken || state.view !== "tools") return false;
+    const prevRenderedPeriod = state.toolsReport?.period || "";
+    state.toolsReport = report;
+    state.toolsReportPeriod = requestedPeriod;
+    if (toolsPeriods.includes(report.period)) {
+      state.toolsPeriod = report.period;
+    }
+    syncToolsTabUI();
+    renderToolsStats(report, prevRenderedPeriod === report.period);
+    return true;
+  } catch (error) {
+    if (token !== state.toolsToken || state.view !== "tools") return false;
+    errBox.textContent = error.message;
+    errBox.classList.remove("hidden");
+    if (!samePeriodLoaded) {
+      state.toolsReport = null;
+      state.toolsReportPeriod = null;
+      if (periodMeta) periodMeta.innerHTML = "";
+      if (badge) {
+        badge.textContent = "Недоступно";
+        badge.className = "search-provider-pill search-provider-disabled";
+      }
+      body.innerHTML =
+        '<div class="empty-panel">Не удалось загрузить статистику вызовов инструментов. Нажмите «Обновить» (Alt+R).</div>';
+    }
+    return false;
+  } finally {
+    if (token === state.toolsToken && state.view === "tools") {
+      state.toolsBusy = false;
+      setBusy(state.busy);
+      body.setAttribute("aria-busy", "false");
+    }
+  }
+}
+
+function renderToolsBreakdownMarkup(report) {
+  const allTools = report.by_tool || [];
+  const query = state.toolsFilter.trim().toLowerCase();
+  const filtered = query
+    ? allTools.filter((item) => item.name.toLowerCase().includes(query))
+    : allTools;
+  const countEl = $("#tools-table-count");
+  if (countEl) {
+    countEl.textContent = query
+      ? `${fmtNum(filtered.length)} из ${fmtNum(allTools.length)}`
+      : `${fmtNum(allTools.length)} шт.`;
+  }
+  if (!filtered.length) {
+    return `<div class="tools-filter-empty"><span>По запросу «${esc(state.toolsFilter.trim())}» инструменты не найдены.</span><button id="tools-filter-clear" type="button" class="button" title="Сбросить фильтр · Enter" aria-keyshortcuts="Enter">Сбросить фильтр</button></div>`;
+  }
+  const maxCalls = Math.max(1, ...allTools.map((t) => t.total_calls || 0));
+  const barW = 140,
+    barH = 10;
+  const rows = filtered
+    .map((item) => {
+      const other =
+        (item.cancelled_calls || 0) +
+        (item.running_calls || 0) +
+        (item.unknown_calls || 0);
+      const totalW = item.total_calls
+        ? Math.max(3, (item.total_calls / maxCalls) * barW)
+        : 0;
+      let cursorX = 0;
+      const segs = [
+        ["ok", item.succeeded_calls || 0],
+        ["fail", item.failed_calls || 0],
+        ["other", other],
+      ]
+        .map(([cls, val]) => {
+          if (!val || !item.total_calls) return "";
+          const segW = Math.max(1.5, (val / item.total_calls) * totalW);
+          const x = cursorX;
+          cursorX += segW;
+          const clampedW = Math.max(0, Math.min(segW, barW - x));
+          if (!clampedW) return "";
+          return `<rect x="${x.toFixed(1)}" y="0" width="${clampedW.toFixed(1)}" height="${barH}" class="bar-tool-${cls}"></rect>`;
+        })
+        .join("");
+      const barTitle = `${item.name}: всего ${item.total_calls}, успешно ${item.succeeded_calls}, ошибок ${item.failed_calls}${other ? `, прочих ${other}` : ""}`;
+      const rateVal = item.success_rate_percent;
+      const hasRate = rateVal !== null && rateVal !== undefined;
+      const rateClass = !hasRate
+        ? "muted"
+        : rateVal < 80
+          ? "tools-rate-low"
+          : rateVal < 95
+            ? "tools-rate-warn"
+            : "tools-rate-ok";
+      const rateText = hasRate ? `${fmtPct(rateVal)}%` : "—";
+      const extraBits = [];
+      if (item.cancelled_calls) extraBits.push(`отм: ${fmtNum(item.cancelled_calls)}`);
+      if (item.running_calls) extraBits.push(`не зав: ${fmtNum(item.running_calls)}`);
+      if (item.unknown_calls) extraBits.push(`неизв: ${fmtNum(item.unknown_calls)}`);
+      return `<tr>
+        <td class="tools-name-cell">${esc(item.name)}</td>
+        <td class="tools-bar-col"><svg class="tools-bar-svg" viewBox="0 0 ${barW} ${barH}" preserveAspectRatio="none" role="img" aria-label="${esc(barTitle)}"><title>${esc(barTitle)}</title><rect x="0" y="0" width="${barW}" height="${barH}" rx="2" class="bar-track"></rect>${segs}</svg></td>
+        <td class="mono num"><strong>${fmtNum(item.total_calls)}</strong><span class="tools-sub-meta">${fmtPct(item.share_percent)}%</span></td>
+        <td class="mono num">${fmtNum(item.succeeded_calls)}</td>
+        <td class="mono num"><span class="${item.failed_calls ? "tools-fail-count" : "muted"}">${fmtNum(item.failed_calls)}</span>${extraBits.length ? `<span class="tools-sub-meta">${esc(extraBits.join(" · "))}</span>` : ""}</td>
+        <td class="mono num"><span class="${rateClass}">${esc(rateText)}</span></td>
+        <td class="mono num">${esc(fmtDurationMs(item.avg_duration_ms))}</td>
+        <td class="mono nowrap muted">${esc(item.last_called_at ? shortDate(item.last_called_at) : "—")}</td>
+      </tr>`;
+    })
+    .join("");
+  return `<div class="table-scroll"><table class="data-table tools-breakdown-table"><thead><tr><th>Инструмент</th><th class="tools-bar-col">Соотношение</th><th class="num">Всего</th><th class="num">Успешно</th><th class="num">Ошибки</th><th class="num">Успешность</th><th class="num">Среднее</th><th class="num">Последний вызов</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+function updateToolsBreakdownOnly() {
+  const container = $("#tools-breakdown-content");
+  if (!container || !state.toolsReport) return;
+  container.innerHTML = renderToolsBreakdownMarkup(state.toolsReport);
+}
+
+function renderToolsTimelineChart(report) {
+  const series = report.timeline || [];
+  const unit = report.bucket_unit || "day";
+  const hasOther = series.some((pt) => (pt.other || 0) > 0);
+  const heading = unit === "hour" ? "Динамика вызовов по часам" : "Динамика вызовов по дням";
+  const legend = `<div class="analytics-legend" aria-label="Легенда статусов"><span class="legend-item"><svg class="legend-swatch" viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><rect width="10" height="10" rx="2" class="bar-tool-ok"></rect></svg>успешно</span><span class="legend-item"><svg class="legend-swatch" viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><rect width="10" height="10" rx="2" class="bar-tool-fail"></rect></svg>ошибки</span>${hasOther ? '<span class="legend-item"><svg class="legend-swatch" viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><rect width="10" height="10" rx="2" class="bar-tool-other"></rect></svg>прочие</span>' : ""}</div>`;
+  if (!series.length) {
+    return `<section class="analytics-panel"><div class="analytics-panel-header"><h3>${heading}</h3>${legend}</div><p class="analytics-empty">Нет данных за выбранный период.</p></section>`;
+  }
+  const width = 960,
+    height = 200,
+    padLeft = 38,
+    padRight = 14,
+    padTop = 14,
+    padBottom = 28;
+  const plotW = width - padLeft - padRight;
+  const plotH = height - padTop - padBottom;
+  const maxVal = Math.max(1, ...series.map((d) => d.total || 0));
+  const uniqueTicks = [...new Set([0, Math.ceil(maxVal / 2), maxVal])];
+  const slot = plotW / series.length;
+  const barW = Math.max(4, Math.min(34, slot * 0.62));
+  const labelStep = Math.max(1, Math.ceil(series.length / 10));
+
+  const gridMarkup = uniqueTicks
+    .map((tick) => {
+      const y = padTop + plotH - (tick / maxVal) * plotH;
+      return `<line x1="${padLeft}" y1="${y.toFixed(1)}" x2="${width - padRight}" y2="${y.toFixed(1)}" class="chart-grid"></line><text x="${padLeft - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" class="chart-axis-text">${tick}</text>`;
+    })
+    .join("");
+
+  const barsMarkup = series
+    .map((pt, idx) => {
+      const cx = padLeft + slot * idx + slot / 2;
+      const x = cx - barW / 2;
+      let cursorY = padTop + plotH;
+      const parts = [
+        ["tool-ok", pt.succeeded || 0],
+        ["tool-fail", pt.failed || 0],
+        ["tool-other", pt.other || 0],
+      ];
+      const tip = `${fmtToolsBucketFull(pt.bucket, unit)} — всего: ${pt.total} (успешно: ${pt.succeeded || 0}, ошибок: ${pt.failed || 0}${pt.other ? `, прочих: ${pt.other}` : ""})`;
+      const rects = parts
+        .map(([cls, val]) => {
+          if (!val) return "";
+          const h = Math.max(1, (val / maxVal) * plotH);
+          cursorY -= h;
+          return `<rect x="${x.toFixed(1)}" y="${cursorY.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" class="bar-${cls}"><title>${esc(tip)}</title></rect>`;
+        })
+        .join("");
+      const lastIdx = series.length - 1;
+      const showLabel =
+        idx === 0 ||
+        idx === lastIdx ||
+        (idx % labelStep === 0 && lastIdx - idx >= Math.ceil(labelStep * 0.6));
+      const xLabel = showLabel
+        ? `<text x="${cx.toFixed(1)}" y="${height - 8}" text-anchor="middle" class="chart-axis-text">${esc(fmtToolsBucketShort(pt.bucket, unit))}</text>`
+        : "";
+      return `<g class="chart-day" data-bucket="${esc(pt.bucket)}">${rects}${xLabel}</g>`;
+    })
+    .join("");
+
+  const activeRows = series.filter((d) => d.total > 0);
+  const tableRows = (activeRows.length ? activeRows : series)
+    .map(
+      (d) =>
+        `<tr><td class="mono nowrap">${esc(fmtToolsBucketFull(d.bucket, unit))}</td><td class="mono">${fmtNum(d.total)}</td><td class="mono">${fmtNum(d.succeeded)}</td><td class="mono">${fmtNum(d.failed)}</td><td class="mono">${fmtNum(d.other)}</td></tr>`,
+    )
+    .join("");
+  const tableTitle = unit === "hour" ? "Таблица по часам" : "Таблица по дням";
+  const dataTable = `<details id="tools-timeline-table" class="chart-table-details"><summary title="${tableTitle} · Enter / Пробел" aria-keyshortcuts="Enter Space">${tableTitle} (${activeRows.length || series.length})</summary><div class="table-scroll"><table class="data-table chart-data-table"><thead><tr><th>${unit === "hour" ? "Час (UTC)" : "Дата"}</th><th>Всего</th><th>Успешно</th><th>Ошибки</th><th>Прочие</th></tr></thead><tbody>${tableRows}</tbody></table></div></details>`;
+  const summaryLabel = `${heading}: ${series.length} интерв., максимум ${maxVal}.`;
+  return `<section class="analytics-panel"><div class="analytics-panel-header"><h3>${heading}</h3>${legend}</div><div class="chart-wrap" tabindex="0" aria-label="${esc(heading)}"><svg class="growth-chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="${esc(summaryLabel)}">${gridMarkup}${barsMarkup}</svg></div>${dataTable}</section>`;
+}
+
+function renderToolsTriggerPanel(report) {
+  const triggers = report.by_trigger || [];
+  const maxCalls = Math.max(1, ...triggers.map((t) => t.total_calls || 0));
+  const barW = 200,
+    barH = 10;
+  const rows = triggers
+    .map((t) => {
+      const w = t.total_calls ? Math.max(3, (t.total_calls / maxCalls) * barW) : 0;
+      const errSuffix = t.failed_calls ? ` · ${fmtNum(t.failed_calls)} ош.` : "";
+      return `<div class="tools-trigger-row"><span class="kind-bar-name">${esc(triggerLabels[t.trigger] || t.trigger)}</span><svg class="kind-bar-svg" viewBox="0 0 ${barW} ${barH}" preserveAspectRatio="none" aria-hidden="true"><rect x="0" y="0" width="${barW}" height="${barH}" rx="2" class="bar-track"></rect>${w ? `<rect x="0" y="0" width="${w.toFixed(1)}" height="${barH}" rx="2" class="bar-${esc(t.trigger)}"></rect>` : ""}</svg><span class="search-mode-calls">${fmtNum(t.total_calls)}</span><span class="search-mode-cost">${fmtPct(t.share_percent)}%${esc(errSuffix)}</span></div>`;
+    })
+    .join("");
+  return `<section class="analytics-panel"><div class="analytics-panel-header"><h3>По источникам</h3><span class="muted analytics-sub">Интерактивные и фоновые</span></div>${rows || '<p class="analytics-empty">Вызовов инструментов пока нет.</p>'}</section>`;
+}
+
+function renderToolsFailuresPanel(report) {
+  const errs = report.recent_failures || [];
+  if (!errs.length) return "";
+  const rows = errs
+    .map((e) => {
+      const href =
+        e.session_id && e.trace_id
+          ? `#/session/${encodeURIComponent(e.session_id)}?${new URLSearchParams({ trace: e.trace_id })}`
+          : "";
+      return `<tr><td class="mono nowrap">${esc(date(e.started_at))}</td><td class="mono">${esc(e.name)}</td><td>${esc(triggerLabels[e.trigger] || e.trigger || "—")}</td><td class="mono nowrap">${esc(fmtDurationMs(e.duration_ms))}</td><td>${href ? `<a data-tools-trace="${esc(e.trace_id)}" href="${esc(href)}" title="Открыть трассировку вызова · Enter" aria-keyshortcuts="Enter">Открыть trace</a>` : "—"}</td></tr>`;
+    })
+    .join("");
+  return `<section class="analytics-panel"><div class="analytics-panel-header"><h3>Последние ошибки инструментов</h3><span class="muted analytics-sub">Последние ${errs.length}</span></div><div class="table-scroll"><table class="data-table tools-failures-table"><thead><tr><th>Время</th><th>Инструмент</th><th>Источник</th><th>Длительность</th><th>Трассировка</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
+}
+
+function renderToolsStats(report, preserveUI = false) {
+  const body = $("#tools-stats-body");
+  if (!body) return;
+  const timelineTableOpen = preserveUI && Boolean($("#tools-timeline-table")?.open);
+  const active =
+    preserveUI && body.contains(document.activeElement) ? document.activeElement : null;
+  const focusedFilter = active?.id === "tools-filter";
+  const filterSelStart = focusedFilter ? active.selectionStart : null;
+  const filterSelEnd = focusedFilter ? active.selectionEnd : null;
+  const focusedTimelineSummary = Boolean(
+    active?.matches("#tools-timeline-table > summary"),
+  );
+  const focusedTrace = active?.dataset?.toolsTrace || "";
+  const focusedChartWrap = Boolean(active?.classList?.contains("chart-wrap"));
+
+  const t = report.totals || {};
+  const badge = $("#tools-total-badge");
+  if (badge) {
+    if (t.total_calls > 0) {
+      badge.textContent = `${fmtNum(t.total_calls)} выз. · ${fmtNum(t.unique_tools)} инстр.`;
+      badge.className = "search-provider-pill search-provider-exa";
+    } else {
+      badge.textContent = "Нет вызовов";
+      badge.className = "search-provider-pill search-provider-disabled";
+    }
+  }
+  const meta = $("#tools-period-meta");
+  if (meta) {
+    const pieces = fmtToolsPeriodRange(report);
+    meta.innerHTML = pieces.map((p) => `<span>${esc(p)}</span>`).join("");
+  }
+
+  if (!t.total_calls) {
+    const isAll = report.period === "all";
+    const periodName = toolsPeriodLabels[report.period] || report.period;
+    const altPrefix = isMac ? "⌥" : "Alt";
+    body.innerHTML = `<div class="analytics-root"><div class="empty-panel"><p>${
+      isAll
+        ? "Вызовов инструментов пока нет."
+        : `За выбранный период («${esc(periodName)}») вызовов инструментов не найдено.`
+    }</p><p class="muted">${
+      isAll
+        ? "Статистика появится автоматически после первых сохранённых вызовов инструментов агентом в <code>openalbert_traces</code>."
+        : "Выберите более широкий период или откройте статистику за всё время."
+    }</p>${
+      isAll
+        ? ""
+        : `<div class="tools-empty-actions"><button type="button" class="button" data-tools-period="all" data-tools-focus-tab="true" title="Показать статистику за всё время (Alt+4)" aria-keyshortcuts="Alt+4">Показать за всё время <kbd>${altPrefix} 4</kbd></button></div>`
+    }</div></div>`;
+    return;
+  }
+
+  const hasSuccessRate =
+    t.success_rate_percent !== null && t.success_rate_percent !== undefined;
+  const failCardClass =
+    t.failed_calls > 0 && hasSuccessRate && t.success_rate_percent < 80
+      ? "kpi-budget-over"
+      : t.failed_calls > 0
+        ? "kpi-budget-warning"
+        : "";
+  const failSubClass =
+    t.failed_calls > 0 && hasSuccessRate && t.success_rate_percent < 80
+      ? "kpi-sub-danger"
+      : t.failed_calls > 0
+        ? "kpi-sub-warning"
+        : "muted";
+  const failSubParts = [];
+  if (t.failed_calls === 0) failSubParts.push("Без ошибок за период");
+  else if (hasSuccessRate) {
+    failSubParts.push(`Доля ошибок: ${fmtPct(100 - t.success_rate_percent)}%`);
+  }
+  if (t.cancelled_calls > 0) failSubParts.push(`Отменено: ${fmtNum(t.cancelled_calls)}`);
+  if (t.running_calls > 0) failSubParts.push(`Не завершено: ${fmtNum(t.running_calls)}`);
+  if (t.unknown_calls > 0) failSubParts.push(`Без статуса: ${fmtNum(t.unknown_calls)}`);
+
+  const kpis = `<div class="analytics-kpis">
+    <div class="kpi-card">
+      <div class="kpi-label">Всего вызовов</div>
+      <div class="kpi-value">${fmtNum(t.total_calls)}</div>
+      <div class="kpi-sub muted">Уникальных инструментов: ${fmtNum(t.unique_tools)}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Успешные</div>
+      <div class="kpi-value">${fmtNum(t.succeeded_calls)}</div>
+      <div class="kpi-sub muted">${hasSuccessRate ? `Успешность: ${fmtPct(t.success_rate_percent)}%` : "Нет завершённых вызовов"}</div>
+    </div>
+    <div class="kpi-card ${failCardClass}">
+      <div class="kpi-label">Ошибки</div>
+      <div class="kpi-value">${fmtNum(t.failed_calls)}</div>
+      <div class="kpi-sub ${failSubClass}">${esc(failSubParts.join(" · "))}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Средняя длительность</div>
+      <div class="kpi-value">${esc(fmtDurationMs(t.avg_duration_ms))}</div>
+      <div class="kpi-sub muted">${t.avg_duration_ms !== null && t.avg_duration_ms !== undefined ? "По завершённым трассам" : "Длительность недоступна"}</div>
+    </div>
+  </div>`;
+
+  const breakdownPanel = `<section class="analytics-panel"><div class="analytics-panel-header"><div><h3>Вызовы по инструментам</h3></div><div class="tools-panel-controls"><span id="tools-table-count" class="muted analytics-sub">${fmtNum((report.by_tool || []).length)} шт.</span><label class="sr-only" for="tools-filter">Фильтр по названию инструмента</label><div class="search-wrap tools-filter-wrap"><span aria-hidden="true">⌕</span><input id="tools-filter" type="search" placeholder="Фильтр по инструменту…" autocomplete="off" value="${esc(state.toolsFilter)}" aria-keyshortcuts="Meta+K Control+K" /><kbd id="tools-filter-key">${isMac ? "⌘ K" : "Ctrl K"}</kbd></div></div></div><div id="tools-breakdown-content">${renderToolsBreakdownMarkup(report)}</div></section>`;
+
+  const failuresPanel = renderToolsFailuresPanel(report);
+  const secondarySection = failuresPanel
+    ? `<div class="analytics-grid">${renderToolsTriggerPanel(report)}${failuresPanel}</div>`
+    : renderToolsTriggerPanel(report);
+
+  const footnote = `<p class="search-footnote">Статистика рассчитывается по сохранённым трассам инструментов (<code>openalbert_traces</code>, <code>kind = "tool"</code>). Повторы из контрольных точек не дублируются; аварийно прерванные вызовы остаются в статусе «Не завершён».</p>`;
+
+  body.innerHTML = `<div class="analytics-root">
+    ${kpis}
+    ${breakdownPanel}
+    ${renderToolsTimelineChart(report)}
+    ${secondarySection}
+    ${footnote}
+  </div>`;
+
+  // Sync filtered count after markup is inserted into DOM
+  const countEl = $("#tools-table-count");
+  if (countEl && state.toolsFilter.trim()) {
+    const q = state.toolsFilter.trim().toLowerCase();
+    const matched = (report.by_tool || []).filter((item) =>
+      item.name.toLowerCase().includes(q),
+    ).length;
+    countEl.textContent = `${fmtNum(matched)} из ${fmtNum((report.by_tool || []).length)}`;
+  }
+
+  if (timelineTableOpen) {
+    const details = $("#tools-timeline-table");
+    if (details) details.open = true;
+  }
+  if (focusedFilter) {
+    const input = $("#tools-filter");
+    if (input) {
+      input.focus({ preventScroll: true });
+      if (filterSelStart !== null && filterSelEnd !== null) {
+        try {
+          input.setSelectionRange(filterSelStart, filterSelEnd);
+        } catch {}
+      }
+    }
+  } else if (focusedTimelineSummary) {
+    $("#tools-timeline-table > summary")?.focus({ preventScroll: true });
+  } else if (focusedTrace) {
+    [...body.querySelectorAll("[data-tools-trace]")]
+      .find((el) => el.dataset.toolsTrace === focusedTrace)
+      ?.focus({ preventScroll: true });
+  } else if (focusedChartWrap) {
+    $(".chart-wrap", body)?.focus({ preventScroll: true });
+  }
+}
 function renderFiles() {
   const focusedKey = document.activeElement?.dataset.file;
   $("#files-list").innerHTML = state.files.length
@@ -2193,6 +2747,22 @@ main.addEventListener("toggle", async (event) => {
 }, true);
 
 main.addEventListener("click", (event) => {
+  const toolsPeriod = event.target.closest("[data-tools-period]");
+  if (toolsPeriod) {
+    setToolsPeriod(toolsPeriod.dataset.toolsPeriod, {
+      focusTab: toolsPeriod.dataset.toolsFocusTab === "true",
+    });
+    return;
+  }
+  if (event.target.closest("#tools-filter-clear")) {
+    state.toolsFilter = "";
+    const input = $("#tools-filter");
+    if (input) input.value = "";
+    updateToolsBreakdownOnly();
+    input?.focus();
+    announce("Фильтр инструментов сброшен");
+    return;
+  }
   const searchTab = event.target.closest("[data-search-tab]");
   if (searchTab) {
     setSearchTab(searchTab.dataset.searchTab);
@@ -2289,6 +2859,11 @@ main.addEventListener("change", (event) => {
   }
 });
 main.addEventListener("input", (event) => {
+  if (event.target.id === "tools-filter") {
+    state.toolsFilter = event.target.value;
+    updateToolsBreakdownOnly();
+    return;
+  }
   if (event.target.id === "memory-search") {
     state.memoryQuery = event.target.value;
     scheduleMemory();
@@ -2316,6 +2891,18 @@ main.addEventListener("keydown", (event) => {
   )
     return;
   event.preventDefault();
+  if (event.target.dataset.toolsPeriod) {
+    let index = toolsPeriods.indexOf(state.toolsPeriod);
+    index =
+      event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? toolsPeriods.length - 1
+          : (index + (event.key === "ArrowRight" ? 1 : -1) + toolsPeriods.length) %
+            toolsPeriods.length;
+    setToolsPeriod(toolsPeriods[index], { focusTab: true });
+    return;
+  }
   if (event.target.dataset.searchTab) {
     let index = searchTabs.indexOf(state.searchTab);
     index =
@@ -2358,7 +2945,7 @@ document.addEventListener("keydown", (event) => {
   if (event.isComposing || event.keyCode === 229 || event.repeat) {
     if (
       (event.key === "Enter" || event.key === " ") &&
-      event.target.closest("button,summary,#download-file,#nav-memory,#nav-search,#show-other-tools")
+      event.target.closest("button,summary,#download-file,#nav-memory,#nav-search,#nav-tools,#show-other-tools")
     )
       event.preventDefault();
     return;
@@ -2418,12 +3005,33 @@ document.addEventListener("keydown", (event) => {
       $("#file-prefix").select();
       return;
     }
+    if (state.view === "tools") {
+      const input = $("#tools-filter");
+      if (input) {
+        input.focus();
+        input.select();
+      }
+      return;
+    }
     if (!$("#search").getClientRects().length) {
       location.hash = "#/";
       route();
     }
     $("#search").focus();
     $("#search").select();
+  }
+  if (
+    state.view === "tools" &&
+    event.altKey &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.shiftKey &&
+    ["Digit1", "Digit2", "Digit3", "Digit4"].includes(event.code) &&
+    !event.target.closest("input, textarea, select, [contenteditable]")
+  ) {
+    event.preventDefault();
+    const idx = Number(event.code.slice(5)) - 1;
+    setToolsPeriod(toolsPeriods[idx], { focusTab: true });
   }
   if (
     state.view === "search" &&

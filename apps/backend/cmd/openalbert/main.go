@@ -203,6 +203,7 @@ func run() error {
 	inspector.Register(mux, repo, artifacts)
 	inspector.RegisterMemory(mux, repo, knowledgeStore)
 	inspector.RegisterSearch(mux, repo, search, c.ExaMonthlyBudgetUSD)
+	inspector.RegisterTools(mux, repo)
 	runtime.Start(ctx)
 	defer runtime.Wait()
 	defer cancel()

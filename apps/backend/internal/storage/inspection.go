@@ -376,6 +376,66 @@ WHERE m.id = ?2
 
 var _ inspector.MemoryMetadataStore = (*Store)(nil)
 var _ inspector.SearchUsageStore = (*Store)(nil)
+var _ inspector.ToolUsageStore = (*Store)(nil)
+
+const inspectToolUsageBoundedSQL = `SELECT id, session_id, started_at, COALESCE(ended_at, ''),
+ COALESCE(trace_name, ''), COALESCE(trace_status, ''), COALESCE(trigger_kind, '')
+FROM openalbert_traces
+WHERE trace_kind = 'tool'
+ AND started_at >= ?1
+ AND started_at < ?2
+ORDER BY started_at DESC, id DESC`
+
+const inspectToolUsageAllSQL = `SELECT id, session_id, started_at, COALESCE(ended_at, ''),
+ COALESCE(trace_name, ''), COALESCE(trace_status, ''), COALESCE(trigger_kind, '')
+FROM openalbert_traces
+WHERE trace_kind = 'tool'
+ORDER BY started_at DESC, id DESC`
+
+// InspectToolUsage reads scalar tool trace metrics over [from, to) (or all tool
+// traces when both bounds are zero) using the partial covering index without
+// reading full trace JSON payloads.
+func (s *Store) InspectToolUsage(ctx context.Context, from, to time.Time) ([]inspector.ToolUsageRecord, error) {
+	var (
+		rows *tracedRows
+		err  error
+	)
+	if from.IsZero() && to.IsZero() {
+		rows, err = s.query(ctx, inspectToolUsageAllSQL)
+	} else {
+		rows, err = s.query(ctx, inspectToolUsageBoundedSQL, formatTime(from.UTC()), formatTime(to.UTC()))
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []inspector.ToolUsageRecord{}
+	for rows.Next() {
+		var r inspector.ToolUsageRecord
+		var startedAtStr, endedAtStr string
+		if err := rows.Scan(
+			&r.TraceID,
+			&r.SessionID,
+			&startedAtStr,
+			&endedAtStr,
+			&r.Name,
+			&r.Status,
+			&r.Trigger,
+		); err != nil {
+			return nil, err
+		}
+		if t, err := parseTime(startedAtStr); err == nil {
+			r.StartedAt = t
+		}
+		if endedAtStr != "" {
+			if t, err := parseTime(endedAtStr); err == nil {
+				r.EndedAt = &t
+			}
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
 
 const inspectSearchUsageSQL = `SELECT id, session_id, started_at,
  search_outcome_at,
