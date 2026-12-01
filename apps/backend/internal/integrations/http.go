@@ -90,11 +90,31 @@ func providerURL(raw string) (string, error) {
 	}
 	return strings.TrimRight(u.String(), "/"), nil
 }
+
+const (
+	http2SendPingTimeout  = 15 * time.Second
+	http2PingTimeout      = 10 * time.Second
+	http2WriteByteTimeout = 10 * time.Second
+)
+
+func hardenedTransport() *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.HTTP2 = &http.HTTP2Config{
+		SendPingTimeout:  http2SendPingTimeout,
+		PingTimeout:      http2PingTimeout,
+		WriteByteTimeout: http2WriteByteTimeout,
+	}
+	return tr
+}
+
 func httpClient(c *http.Client, timeout time.Duration) *http.Client {
 	if c == nil {
 		c = &http.Client{}
 	}
 	copy := *c
+	if copy.Transport == nil {
+		copy.Transport = hardenedTransport()
+	}
 	if copy.Timeout <= 0 {
 		copy.Timeout = timeout
 	}

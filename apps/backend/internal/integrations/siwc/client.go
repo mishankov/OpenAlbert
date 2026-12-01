@@ -133,6 +133,16 @@ func New(path, model string) (*Client, error) {
 	return NewWithCatalogProfile(path, model, domain.ModelProfile{})
 }
 
+func hardenedTransport() *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.HTTP2 = &http.HTTP2Config{
+		SendPingTimeout:  15 * time.Second,
+		PingTimeout:      10 * time.Second,
+		WriteByteTimeout: 10 * time.Second,
+	}
+	return tr
+}
+
 // NewWithCatalogProfile uses the selected profile for the account's model catalog.
 func NewWithCatalogProfile(path, model string, profile domain.ModelProfile) (*Client, error) {
 	if path == "" {
@@ -149,7 +159,18 @@ func NewWithCatalogProfile(path, model string, profile domain.ModelProfile) (*Cl
 		f.Close()
 		return nil, errors.New("ChatGPT credential store is already in use")
 	}
-	c := &Client{path: path, lock: f, http: &http.Client{Timeout: 120 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, authURL: issuer + "/api/accounts/authorize", tokenURL: issuer + "/api/accounts/oauth/token", apiURL: resource}
+	c := &Client{
+		path: path,
+		lock: f,
+		http: &http.Client{
+			Transport:     hardenedTransport(),
+			Timeout:       120 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		authURL:  issuer + "/api/accounts/authorize",
+		tokenURL: issuer + "/api/accounts/oauth/token",
+		apiURL:   resource,
+	}
 	c.catalogEndpoint = apiEndpoint{baseURL: profile.BaseURL, headers: maps.Clone(profile.Headers)}
 	c.keys = oidc.NewRemoteKeySet(oidc.ClientContext(context.Background(), c.http), issuer+"/.well-known/jwks.json")
 	data, err := os.ReadFile(path)
@@ -178,7 +199,12 @@ func NewWithCatalogProfile(path, model string, profile domain.ModelProfile) (*Cl
 	}
 	return c, nil
 }
-func (c *Client) Close() error { return c.lock.Close() }
+func (c *Client) Close() error {
+	if c.http != nil {
+		c.http.CloseIdleConnections()
+	}
+	return c.lock.Close()
+}
 func (c *Client) save(v credentials) error {
 	data, err := json.Marshal(v)
 	if err != nil {

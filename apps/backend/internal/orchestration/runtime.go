@@ -236,12 +236,17 @@ func (r *Runtime) poll(ctx context.Context) {
 			}
 			continue
 		}
+		pollEvent := telemetry.Start(ctx, r.Logger, "telegram.poll")
 		updates, err := r.Telegram.Poll(ctx, offset)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			r.record(ctx, "telegram.poll", err)
+			var transportErr *integrations.TelegramTransportError
+			if errors.As(err, &transportErr) && transportErr.Category != "" {
+				pollEvent.Set("transport_error", transportErr.Category)
+			}
+			pollEvent.End(err)
 			if !r.pause(ctx, 5*time.Second) {
 				return
 			}
