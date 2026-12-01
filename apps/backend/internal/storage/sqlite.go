@@ -136,6 +136,10 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("begin migration: %w", err)
 	}
 	defer tx.Rollback()
+	if err := migrateOpenAlbertTraces(ctx, tx.conn); err != nil {
+		s.Close()
+		return nil, fmt.Errorf("migrate traces: %w", err)
+	}
 	if _, err := tx.conn.ExecContext(ctx, schema); err != nil {
 		s.Close()
 		return nil, fmt.Errorf("migrate sqlite: %w", err)
@@ -475,6 +479,55 @@ func upsertCheckpointSQL(execFn func(context.Context, string, ...any) (sql.Resul
 	)
 }
 
+func migrateOpenAlbertTraces(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(openalbert_traces)`)
+	if err != nil {
+		return err
+	}
+	cols := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(cols) == 0 {
+		return nil
+	}
+	added := false
+	if !cols["trace_kind"] {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE openalbert_traces ADD COLUMN trace_kind TEXT`); err != nil {
+			return err
+		}
+		added = true
+	}
+	if !cols["trace_name"] {
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE openalbert_traces ADD COLUMN trace_name TEXT`); err != nil {
+			return err
+		}
+		added = true
+	}
+	if added {
+		if _, err := conn.ExecContext(ctx, `UPDATE openalbert_traces
+ SET trace_kind = COALESCE(NULLIF(json_extract(data, '$.kind'), ''), trace_kind),
+     trace_name = COALESCE(NULLIF(json_extract(data, '$.name'), ''), trace_name)
+ WHERE (trace_kind IS NULL OR trace_name IS NULL) AND json_valid(data)`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func upsertTraceSQL(execFn func(context.Context, string, ...any) (sql.Result, error), ctx context.Context, tr domain.Trace) error {
 	raw, err := json.Marshal(tr)
 	if err != nil {
@@ -495,6 +548,14 @@ func upsertTraceSQL(execFn func(context.Context, string, ...any) (sql.Result, er
 	var traceStatus any
 	if tr.Status != "" {
 		traceStatus = tr.Status
+	}
+	var traceKind any
+	if tr.Kind != "" {
+		traceKind = tr.Kind
+	}
+	var traceName any
+	if tr.Name != "" {
+		traceName = tr.Name
 	}
 	var searchProvider, searchMode, searchResolvedMode, searchCostUSD, searchHTTPStatus, searchResults, searchCompletedAt any
 	searchRateLimited := 0
@@ -532,8 +593,8 @@ func upsertTraceSQL(execFn func(context.Context, string, ...any) (sql.Result, er
  trigger_kind, task_id,
  search_provider, search_mode, search_resolved_mode,
  search_cost_usd, search_http_status, search_results, search_rate_limited,
- search_completed_at, search_outcome_at, trace_status
-) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+ search_completed_at, search_outcome_at, trace_status, trace_kind, trace_name
+) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
 ON CONFLICT(id) DO UPDATE SET
  turn_id = excluded.turn_id,
  started_at = excluded.started_at,
@@ -550,13 +611,15 @@ ON CONFLICT(id) DO UPDATE SET
  search_rate_limited = excluded.search_rate_limited,
  search_completed_at = excluded.search_completed_at,
  search_outcome_at = excluded.search_outcome_at,
- trace_status = excluded.trace_status
+ trace_status = excluded.trace_status,
+ trace_kind = excluded.trace_kind,
+ trace_name = excluded.trace_name
 WHERE openalbert_traces.session_id = excluded.session_id`,
 		tr.ID, tr.SessionID, tr.TurnID, startedAt, endedAt, string(raw),
 		triggerKind, taskID,
 		searchProvider, searchMode, searchResolvedMode,
 		searchCostUSD, searchHTTPStatus, searchResults, searchRateLimited,
-		searchCompletedAt, searchOutcomeAt, traceStatus,
+		searchCompletedAt, searchOutcomeAt, traceStatus, traceKind, traceName,
 	)
 	if err != nil {
 		return err

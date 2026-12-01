@@ -2,10 +2,12 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"openalbert/apps/backend/internal/domain"
 	"openalbert/apps/backend/internal/inspector"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -478,6 +480,9 @@ func TestInspectSessionOriginsSchemaIndexesAndQueryContract(t *testing.T) {
 		"search_completed_at TEXT",
 		"search_outcome_at TEXT",
 		"CREATE INDEX IF NOT EXISTS openalbert_traces_search_usage",
+		"trace_kind TEXT",
+		"trace_name TEXT",
+		"CREATE INDEX IF NOT EXISTS openalbert_traces_tool_usage",
 	} {
 		if !strings.Contains(schema, want) {
 			t.Fatalf("schema.sql missing expected column/index clause %q", want)
@@ -506,6 +511,9 @@ func TestInspectSessionOriginsSchemaIndexesAndQueryContract(t *testing.T) {
 	}
 	if strings.Contains(inspectSearchUsageSQL, "data") {
 		t.Fatalf("inspectSearchUsageSQL must read scalar columns, not JSON data:\n%s", inspectSearchUsageSQL)
+	}
+	if strings.Contains(inspectToolUsageBoundedSQL, "data") || strings.Contains(inspectToolUsageAllSQL, "data") {
+		t.Fatalf("inspectToolUsage SQL must read scalar columns, not JSON data")
 	}
 }
 
@@ -590,5 +598,174 @@ func TestInspectSearchUsageSQLite(t *testing.T) {
 		if strings.Contains(histJSON, forbidden) {
 			t.Fatalf("historical InspectTrace leaked %q: %s", forbidden, histJSON)
 		}
+	}
+}
+
+func TestInspectToolUsageSQLiteAndMigration(t *testing.T) {
+	ctx := context.Background()
+	repo := openTestSQLite(t)
+
+	base := time.Date(2031, 5, 10, 12, 0, 0, 0, time.UTC)
+	end1 := base.Add(350 * time.Millisecond)
+	end2 := base.Add(-2*time.Hour + 900*time.Millisecond)
+	idPrefix := fmt.Sprintf("tool-usage-%d", time.Now().UnixNano())
+
+	for _, tr := range []domain.Trace{
+		{
+			ID: idPrefix + "-tool-ok", SessionID: idPrefix, TurnID: "t1", Trigger: "message",
+			Kind: "tool", Name: "web_search", Status: "completed",
+			StartedAt: base, EndedAt: &end1,
+		},
+		{
+			ID: idPrefix + "-tool-fail", SessionID: idPrefix, TurnID: "t2", Trigger: "task",
+			Kind: "tool", Name: "computer_exec", Status: "failed",
+			StartedAt: base.Add(-2 * time.Hour), EndedAt: &end2,
+		},
+		{
+			ID: idPrefix + "-tool-old", SessionID: idPrefix, TurnID: "t3", Trigger: "coding",
+			Kind: "tool", Name: "memory_search", Status: "completed",
+			StartedAt: base.AddDate(0, 0, -20),
+		},
+		{
+			ID: idPrefix + "-model", SessionID: idPrefix, TurnID: "t1", Trigger: "message",
+			Kind: "model", Name: "gpt-5", Status: "completed",
+			StartedAt: base,
+		},
+		{
+			ID: idPrefix + "-analysis", SessionID: idPrefix, TurnID: "analysis/" + idPrefix, Trigger: "analysis",
+			Kind: "analysis", Name: "analysis", Status: "completed",
+			StartedAt: base,
+		},
+	} {
+		if err := repo.SaveTrace(ctx, tr); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Bounded window returns only in-window tool traces, newest first
+	bounded, err := repo.InspectToolUsage(ctx, base.Add(-24*time.Hour), base.Add(time.Nanosecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bounded) != 2 {
+		t.Fatalf("expected 2 bounded tool traces, got %+v", bounded)
+	}
+	if bounded[0].TraceID != idPrefix+"-tool-ok" || bounded[0].Name != "web_search" || bounded[0].Status != "completed" || bounded[0].EndedAt == nil || !bounded[0].EndedAt.Equal(end1) {
+		t.Fatalf("unexpected newest bounded tool trace: %+v", bounded[0])
+	}
+	if bounded[1].TraceID != idPrefix+"-tool-fail" || bounded[1].Name != "computer_exec" || bounded[1].Status != "failed" || bounded[1].Trigger != "task" {
+		t.Fatalf("unexpected second bounded tool trace: %+v", bounded[1])
+	}
+
+	// Unbounded all-time window returns all 3 tool traces and skips model/analysis traces
+	all, err := repo.InspectToolUsage(ctx, time.Time{}, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 3 {
+		t.Fatalf("expected 3 total tool traces, got %+v", all)
+	}
+	if all[2].TraceID != idPrefix+"-tool-old" || all[2].EndedAt != nil {
+		t.Fatalf("unexpected oldest tool trace: %+v", all[2])
+	}
+
+	// Query plans must use covering index openalbert_traces_tool_usage without temp B-tree sorting
+	for _, tc := range []struct {
+		name string
+		sql  string
+		args []any
+	}{
+		{"bounded", inspectToolUsageBoundedSQL, []any{formatTime(base.Add(-24 * time.Hour)), formatTime(base.Add(time.Nanosecond))}},
+		{"all", inspectToolUsageAllSQL, nil},
+	} {
+		rows, err := repo.query(ctx, "EXPLAIN QUERY PLAN "+tc.sql, tc.args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			plan = append(plan, detail)
+		}
+		rows.Close()
+		joined := strings.Join(plan, "\n")
+		if !strings.Contains(joined, "openalbert_traces_tool_usage") {
+			t.Fatalf("%s plan missing openalbert_traces_tool_usage:\n%s", tc.name, joined)
+		}
+		if strings.Contains(joined, "USE TEMP B-TREE FOR ORDER BY") {
+			t.Fatalf("%s plan unexpectedly used temp B-tree:\n%s", tc.name, joined)
+		}
+	}
+
+	// Existing pre-migration DB without trace_kind/trace_name migrates and backfills cleanly on Open
+	legacyPath := filepath.Join(t.TempDir(), "legacy.db")
+	rawDB, err := sql.Open("sqlite", legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = rawDB.ExecContext(ctx, `CREATE TABLE openalbert_traces (
+		id TEXT PRIMARY KEY,
+		session_id TEXT NOT NULL,
+		turn_id TEXT NOT NULL,
+		started_at TEXT NOT NULL,
+		ended_at TEXT,
+		data TEXT NOT NULL,
+		trigger_kind TEXT,
+		task_id TEXT,
+		search_provider TEXT,
+		search_mode TEXT,
+		search_resolved_mode TEXT,
+		search_cost_usd REAL,
+		search_http_status INTEGER,
+		search_results INTEGER,
+		search_rate_limited INTEGER NOT NULL DEFAULT 0,
+		search_completed_at TEXT,
+		search_outcome_at TEXT NOT NULL,
+		trace_status TEXT
+	);`)
+	if err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	legacyToolData, _ := json.Marshal(domain.Trace{
+		ID: "legacy-tool-1", SessionID: "legacy-s1", TurnID: "legacy-t1",
+		Trigger: "message", Kind: "tool", Name: "web_read", Status: "completed", StartedAt: base,
+	})
+	legacyModelData, _ := json.Marshal(domain.Trace{
+		ID: "legacy-model-1", SessionID: "legacy-s1", TurnID: "legacy-t1",
+		Trigger: "message", Kind: "model", Name: "gpt-5", Status: "completed", StartedAt: base,
+	})
+	for _, row := range []struct {
+		id, data string
+	}{
+		{"legacy-tool-1", string(legacyToolData)},
+		{"legacy-model-1", string(legacyModelData)},
+	} {
+		if _, err := rawDB.ExecContext(ctx, `INSERT INTO openalbert_traces(id, session_id, turn_id, started_at, data, trigger_kind, search_outcome_at, trace_status) VALUES(?1, 'legacy-s1', 'legacy-t1', ?2, ?3, 'message', ?2, 'completed')`,
+			row.id, formatTime(base), row.data); err != nil {
+			rawDB.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	migrated, err := Open(ctx, legacyPath)
+	if err != nil {
+		t.Fatalf("Open on legacy DB failed: %v", err)
+	}
+	defer migrated.Close()
+	got, err := migrated.InspectToolUsage(ctx, time.Time{}, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].TraceID != "legacy-tool-1" || got[0].Name != "web_read" || got[0].Status != "completed" {
+		t.Fatalf("expected backfilled legacy tool trace, got %+v", got)
 	}
 }

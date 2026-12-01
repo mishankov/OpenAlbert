@@ -150,7 +150,9 @@ CREATE TABLE IF NOT EXISTS openalbert_traces (
     search_rate_limited INTEGER NOT NULL DEFAULT 0,
     search_completed_at TEXT,
     search_outcome_at TEXT NOT NULL,
-    trace_status TEXT
+    trace_status TEXT,
+    trace_kind TEXT,
+    trace_name TEXT
 );
 CREATE INDEX IF NOT EXISTS openalbert_traces_session
     ON openalbert_traces(session_id, started_at, id);
@@ -163,6 +165,9 @@ CREATE INDEX IF NOT EXISTS openalbert_traces_session_task
 CREATE INDEX IF NOT EXISTS openalbert_traces_search_usage
     ON openalbert_traces(search_outcome_at DESC, id DESC, session_id, started_at, trace_status, trigger_kind, task_id, search_provider, search_mode, search_resolved_mode, search_cost_usd, search_http_status, search_results, search_rate_limited)
     WHERE search_provider IS NOT NULL;
+CREATE INDEX IF NOT EXISTS openalbert_traces_tool_usage
+    ON openalbert_traces(started_at DESC, id DESC, session_id, ended_at, trace_name, trace_status, trigger_kind)
+    WHERE trace_kind = 'tool';
 
 -- A common sequence for transport-visible history, independent of model turns.
 CREATE TABLE IF NOT EXISTS openalbert_public_timeline (
