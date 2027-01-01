@@ -3,7 +3,7 @@ module openalbert/services/backup
 go 1.26.0
 
 require (
-	filippo.io/age v1.3.2
+	filippo.io/age v1.4.0
 	github.com/mishankov/OpenAlbert/shared/backup v0.0.0
 )
 
