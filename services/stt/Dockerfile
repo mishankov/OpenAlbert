@@ -7,7 +7,7 @@ RUN git init && git remote add origin https://github.com/NVIDIA/NeMo-Speech.cpp.
 # Build portable CPU code, not instructions discovered on the build host.
 RUN scripts/configure.sh cpu-asr -DGGML_NATIVE=OFF -DGGML_AVX512=OFF -DNEMO_SPEECH_BUILD_DIAR=OFF -DNEMO_SPEECH_BUILD_MIC_CAPTURE=OFF -DNEMO_SPEECH_BUILD_HTTP=ON -DCMAKE_INSTALL_LIBDIR=lib && cmake --build --preset cpu-asr --parallel ${BUILD_JOBS} && cmake --install build/cpu-asr --prefix /opt/nemo
 
-FROM golang:1.27.4-alpine AS proxy-build
+FROM golang:1.27.5-alpine AS proxy-build
 WORKDIR /src
 COPY services/stt ./
 RUN GOWORK=off CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /stt-proxy ./cmd/stt
