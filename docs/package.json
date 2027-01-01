@@ -12,7 +12,7 @@
     "node": ">=22"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.1",
-    "marked": "^18.2.1"
+    "@playwright/test": "^1.66.1",
+    "marked": "^18.4.4"
   }
 }
